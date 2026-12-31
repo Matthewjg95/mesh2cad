@@ -93,6 +93,7 @@ mra/
   meshproc/        Stage 1 — import, repair, stats, body splitting
   recognition/     Stage 2 — segmentation + surface fitting
   intent/          Stage 3 — feature/intent recovery
+  photo/           Experiment: labelled photo regions -> intent (docs/PHOTO_MAP.md)
   reconstruction/  Stage 5 — B-Rep building, bridges, fillets, sheet
   validation/      Stage 6 — solid health checks
   export/          Stage 7 — STEP writer + hole schedules
