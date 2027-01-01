@@ -5,6 +5,8 @@
     confirm MAP.json ID [ID ...]            agree with a proposal
     set MAP.json ID MEANING                 correct one, 'unknown' included
     intent MAP.json                         what the confirmed regions give
+    step MAP.json -o PART.step --thickness MM [--through ID ...]
+         [--depth ID=MM ...] [--leave-out ID ...]   the editable solid
 """
 
 from __future__ import annotations
@@ -27,6 +29,15 @@ def read_grey(path: Path) -> np.ndarray:
         return np.asarray(ImageOps.exif_transpose(image).convert("L"))
 
 
+def _picture(map_path: Path, photo: Path) -> Path:
+    """Where the picture of a map goes: never onto the photo itself."""
+    picture = map_path.with_suffix(".png")
+    if picture.resolve() == photo.resolve():
+        raise ValueError(f"the picture of this map would replace the photo "
+                         f"{photo.name}; give the map another name")
+    return picture
+
+
 def _show(evidence: EvidenceMap) -> None:
     for r in evidence.regions:
         size = f"{r.area_px} px"
@@ -36,6 +47,56 @@ def _show(evidence: EvidenceMap) -> None:
                 size += f" = {2 * r.circle['radius'] * evidence.mm_per_px:.2f} mm"
         print(f"{r.region_id:3}  {r.meaning:12} {r.status:10} "
               f"{r.confidence:.2f}  {size}  ({r.reason})")
+
+
+def _depth(text: str) -> tuple[int, float]:
+    region, _, depth = text.partition("=")
+    try:
+        return int(region), float(depth)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not ID=MM, such as 4=2.5") from None
+
+
+def _step(evidence: EvidenceMap, a: argparse.Namespace) -> int:
+    # The CAD kernel is large; the other commands do without it.
+    from mra.export.step import export_step, import_step
+    from mra.photo.solid import build_photo_solid
+    from mra.validation.checks import validate_shape
+
+    if a.out.suffix.lower() not in (".step", ".stp"):
+        raise ValueError("the solid is a .step file")
+    depths = dict(a.depth)
+    if len(depths) != len(a.depth):
+        raise ValueError("a region has two depths")
+    solid = build_photo_solid(evidence, a.thickness, through=a.through,
+                              depths=depths, leave_out=a.leave_out)
+    # Written beside the target and read back, so that a file under the
+    # wanted name is always a sound one.
+    draft = a.out.with_name(a.out.stem + ".draft.step")
+    try:
+        export_step(solid.shape, draft)
+        again = validate_shape(import_step(draft))
+        if not again.ready_for_export or abs(
+                again.volume - solid.report.volume) > 1e-4 * again.volume:
+            raise RuntimeError("the STEP file does not hold the solid")
+        draft.replace(a.out)
+    finally:
+        draft.unlink(missing_ok=True)
+    base, *openings = solid.intent.features
+    w, h = np.ptp(base.params["profile"], axis=0)
+    print(f"plate {w:.2f} x {h:.2f} x {a.thickness:.2f} mm")
+    for f in openings:
+        p = f.params
+        size = (f"hole diameter {p['diameter']:.2f}" if "diameter" in p
+                else f"window {p['width']:.2f} x {p['height']:.2f}")
+        depth = "through" if p["through"] else f"{p['depth']:.2f} mm deep"
+        print(f"{size} mm, {depth} (region {f.provenance[0]['region_id']})")
+    for i in sorted(set(a.leave_out)):
+        print(f"left out: region {i} ({evidence.region(i).meaning})")
+    print(f"one pixel is {evidence.mm_per_px:.3f} mm; {a.out} holds "
+          f"{again.volume:.0f} mm3")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,22 +119,35 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("confirm", "set"):
             p.add_argument("--photo", type=Path,
                            help="the photo, to draw the picture again")
+    p = sub.add_parser("step")
+    p.add_argument("map", type=Path)
+    p.add_argument("-o", "--out", type=Path, required=True)
+    p.add_argument("--thickness", type=float, required=True, metavar="MM",
+                   help="measured on the part")
+    p.add_argument("--through", type=int, nargs="+", default=[], metavar="ID",
+                   help="openings that go through")
+    p.add_argument("--depth", type=_depth, nargs="+", default=[],
+                   metavar="ID=MM", help="measured depth of a blind opening")
+    p.add_argument("--leave-out", type=int, nargs="+", default=[],
+                   metavar="ID", help="regions that give no geometry")
     a = parser.parse_args(argv)
     try:
         if a.command == "map":
             if a.out.suffix.lower() != ".json":
                 raise ValueError("the map is a .json file")
+            picture = _picture(a.out, a.photo)
             grey = read_grey(a.photo)
             evidence = build_map(grey, name=a.photo.name,
                                  mm_per_px=a.mm_per_px)
             evidence.save(a.out)
-            draw_overlay(grey, evidence).save(a.out.with_suffix(".png"))
+            draw_overlay(grey, evidence).save(picture)
             _show(evidence)
             return 0
         evidence = EvidenceMap.load(a.map)
         if a.command in ("confirm", "set"):
             grey = None
             if a.photo:
+                picture = _picture(a.map, a.photo)
                 grey = read_grey(a.photo)
                 if image_digest(grey) != evidence.image_sha256:
                     raise ValueError("this is not the photo of this map")
@@ -84,7 +158,9 @@ def main(argv: list[str] | None = None) -> int:
                 evidence.relabel(a.id, a.meaning)
             evidence.save(a.map)
             if grey is not None:
-                draw_overlay(grey, evidence).save(a.map.with_suffix(".png"))
+                draw_overlay(grey, evidence).save(picture)
+        if a.command == "step":
+            return _step(evidence, a)
         if a.command == "intent":
             result = map_to_intent(evidence)
             for f in result.features:
@@ -102,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"? {q.text}")
         else:
             _show(evidence)
-    except (ValueError, KeyError, OSError) as error:
+    except (ValueError, KeyError, OSError, RuntimeError) as error:
         print(f"error: {error.args[0] if error.args else error}",
               file=sys.stderr)
         return 2

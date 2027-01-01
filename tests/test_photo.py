@@ -332,3 +332,12 @@ class TestFiles:
         assert main(["confirm", str(out), "1", "--photo", str(shot)]) == 2
         assert main(["confirm", str(out), "77"]) == 2
         assert out.read_bytes() == saved
+
+    def test_the_photo_is_never_overwritten(self, tmp_path, capsys) -> None:
+        shot = tmp_path / "part.png"
+        Image.fromarray(photo()).save(shot)
+        before = shot.read_bytes()
+        assert main(["map", str(shot), "-o", str(tmp_path / "part.json")]) == 2
+        assert "another name" in capsys.readouterr().err
+        assert shot.read_bytes() == before
+        assert not (tmp_path / "part.json").exists()

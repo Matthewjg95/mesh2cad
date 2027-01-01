@@ -5,6 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 _MIN_FIT_LENGTH = 12.0    # px; shorter sides keep their rough position
+_STRAIGHT = 0.6           # px; edge points this close to a line make one side
+_PIXEL_STEP = 1.5         # px; how far rough corners are from the true side
+_CORNER_BLUR = 2.5        # px; edge points this close to a corner are rounded
 _CORNER_REACH = 2.0       # px off both sides; less reads as a sharp corner
 _CIRCLE_MAX_RMS = 0.75    # px
 _CIRCLE_MIN_RADIUS = 3.0  # px
@@ -145,6 +148,20 @@ def _simplify(points: np.ndarray, tolerance: float) -> np.ndarray:
 
 def refine_outline(polygon: list[list[float]],
                    points: np.ndarray) -> list[list[float]]:
+    """Fit the sides to the edge points, again while that removes corners.
+
+    Better corners tell better which points belong to which side, so a
+    second pass can join what the first one could not.
+    """
+    while True:
+        refined = _refine_once(polygon, points)
+        if len(refined) >= len(polygon):
+            return refined
+        polygon = refined
+
+
+def _refine_once(polygon: list[list[float]],
+                 points: np.ndarray) -> list[list[float]]:
     """Move long sides onto the edge points beside them.
 
     Fitted sides meet in their intersection, so a corner is as good as its
@@ -152,9 +169,11 @@ def refine_outline(polygon: list[list[float]],
     does a real bevel with legs below about 4 px.
     """
     corners = np.asarray(polygon, dtype=float)
-    n = len(corners)
-    if n < 3 or len(points) == 0:
+    if len(corners) < 3 or len(points) == 0:
         return polygon
+    corners = _join_straight(corners, points)
+    polygon = corners.tolist()
+    n = len(corners)
     lines: list[tuple[np.ndarray, np.ndarray] | None] = []
     for i in range(n):
         a, b = corners[i], corners[(i + 1) % n]
@@ -166,7 +185,8 @@ def refine_outline(polygon: list[list[float]],
         rel = points - a
         s = rel @ along
         d = rel[:, 0] * along[1] - rel[:, 1] * along[0]
-        near = points[(s > 2.5) & (s < length - 2.5) & (np.abs(d) < 1.8)]
+        near = points[(s > _CORNER_BLUR) & (s < length - _CORNER_BLUR)
+                      & (np.abs(d) < 1.8)]
         if len(near) < 6:
             continue
         mid = near.mean(axis=0)
@@ -187,6 +207,54 @@ def refine_outline(polygon: list[list[float]],
         else:
             out.extend(corners[between])
     return np.asarray(out).tolist()
+
+
+def _join_straight(corners: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Drop corners that only the pixel steps of a slanted side made.
+
+    Two neighbouring sides become one when every edge point beside them lies
+    on one line; the straightest pair goes first.
+    """
+    sides = np.roll(corners, -1, axis=0) - corners
+    square = np.maximum((sides ** 2).sum(axis=1), 1e-12)
+    nearest = np.zeros(len(points), dtype=int)
+    best = np.full(len(points), np.inf)
+    for i, (a, side) in enumerate(zip(corners, sides)):
+        s = np.clip((points - a) @ side / square[i], 0.0, 1.0)
+        off = np.hypot(*(points - a - s[:, None] * side).T)
+        closer = off < best
+        nearest[closer], best[closer] = i, off[closer]
+    near = best < 1.8
+    beside = [points[near & (nearest == i)] for i in range(len(corners))]
+    keep = list(range(len(corners)))
+
+    def bend(k: int) -> float:
+        """How far the points beside corner k are from one line."""
+        both = np.vstack([beside[keep[k - 1]], beside[keep[k]]])
+        ends = corners[[keep[k - 1], keep[(k + 1) % len(keep)]]]
+        for end in ends:
+            both = both[np.hypot(*(both - end).T) > _CORNER_BLUR]
+        if len(both) < 3:
+            return 0.0 if len(both) else np.inf
+        mid = both.mean(axis=0)
+        off = both - mid
+        _, _, axes = np.linalg.svd(off, full_matrices=False)
+        # A short step has no points of its own left: its corners tell.
+        if np.abs((ends - mid) @ axes[1]).max() > _PIXEL_STEP:
+            return np.inf
+        return float(np.abs(off @ axes[1]).max())
+
+    bends = [bend(k) for k in range(len(keep))]
+    while len(keep) > 3:
+        k = int(np.argmin(bends))
+        if bends[k] > _STRAIGHT:
+            break
+        before = keep[k - 1]
+        beside[before] = np.vstack([beside[before], beside[keep[k]]])
+        del keep[k], bends[k]
+        for j in ((k - 1) % len(keep), k % len(keep)):
+            bends[j] = bend(j)
+    return corners[keep]
 
 
 def _hugs(path: np.ndarray, *lines: tuple[np.ndarray, np.ndarray]) -> bool:
