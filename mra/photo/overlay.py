@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from mra.photo.evidence import EvidenceMap
+from mra.photo.square import from_photo
 
 COLOURS: dict[str, tuple[int, int, int]] = {
     "face": (70, 130, 220),
@@ -54,6 +55,14 @@ def draw_overlay(grey: np.ndarray, evidence: EvidenceMap) -> Image.Image:
         if len(r.outline) >= 2:
             loop = [tuple(p) for p in r.polygon()]
             draw.line(loop + loop[:1], fill=colour, width=2)
+    if evidence.square:
+        corners = from_photo(evidence.square,
+                             np.asarray(evidence.square["corners"]))
+        loop = [tuple(p) for p in corners]
+        draw.line(loop + loop[:1], fill="black", width=2)
+        draw.text(tuple(corners.mean(axis=0)),
+                  f"printed square\n{evidence.square['side_mm']:g} mm",
+                  fill="black", font=font, anchor="mm", align="center")
     for r in shown:
         x, y = _label_place(r.mask(evidence.height, evidence.width))
         text = str(r.region_id) + ("" if r.status == "confirmed" else "?")

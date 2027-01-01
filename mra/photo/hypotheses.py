@@ -92,6 +92,9 @@ def map_to_intent(evidence: EvidenceMap) -> IntentResult:
             "proposed": r.proposed,
             "meaning": r.meaning,
             "set_by": r.source,
+            "scale_from": ("given by the user" if evidence.square is None else
+                           f"printed square of "
+                           f"{evidence.square['side_mm']:g} mm"),
         }]
         f.alternatives = [{"meaning": a} for a in r.alternatives
                           if a != r.meaning]

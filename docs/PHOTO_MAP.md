@@ -6,7 +6,7 @@ become geometry. So far: the map, the correction, the way into design intent, an
 ## Use
 
 ```bash
-python -m mra.photo map part.jpg -o part.json --mm-per-px 0.08   # proposes; also draws part.png
+python -m mra.photo map part.jpg -o part.json --square-mm 20     # proposes; also draws part.png
 python -m mra.photo confirm part.json 1 4 5                      # these are right
 python -m mra.photo set part.json 3 face --photo part.jpg        # 3 is a black dot, not a hole
 python -m mra.photo set part.json 7 unknown                      # cannot be told from this photo
@@ -23,7 +23,12 @@ compared with the same shape worked out in the plane.
 With `--photo` the picture is drawn again; a different photo is refused.
 
 **The photo:** one flat part, seen square-on, all of it in the frame, on a plain background that is clearly lighter or
-darker. The scale is given by hand for now.
+darker. Scale, in one of two ways:
+
+- `--square-mm SIDE`: a printed square lies flat beside the part, with paper all round it. Measure its side on the print;
+  a printer may scale. The photo must be whole, not cropped. The program takes out the bend of the lens and the tilt, and
+  the map then shows the straightened photo. If something else could be the square, it asks for `--square-at X Y`.
+- `--mm-per-px S`: the scale by hand, for a photo taken square-on with a lens that does not bend.
 
 ## Labels
 
@@ -95,11 +100,41 @@ off square, cropped to the washer, scale from the printed 20 mm square beside it
 
 Four thin glints had to be relabelled as `face`, and both edges called `round`: they stray up to 6 px from a circle,
 because of the glints and the tilt. The STEP file then has 4 faces; as polygons it had 50. The sizes did not get better by
-that. Uncropped, the larger printed square is taken for the part. The square itself
-came back with five sides, because one of its edges bends by 1.5 px in the photo. The thickness was not measured. This says that the chain runs on a real
+that. Without `--square-mm` the larger printed square is taken for the part. The thickness was not measured. This says that the chain runs on a real
 photo, not that it is accurate.
 
-**Open:** more real photos; lens distortion and tilt (not corrected); finding the scale in the photo; ellipses and
+## Scale, tilt and lens from a printed square (2027-01-01)
+
+`mra/photo/square.py`. The sides of the square are straight, so their bow in the photo gives the lens (one number); then
+four fitted sides give scale and tilt. The result says how much doubt the lens leaves about lengths at the part.
+
+**Synthetic** (`tests/test_photo_square.py`, rays from a tilted camera, washer of 19.12 and 8.71 mm, 0.18 mm per px):
+
+| Scenes | Outer diameter off |
+|---|---|
+| 60 random: tilt to 18 degrees, lens -10 to +15 % at the corner, square anywhere beside the part (one run, not in the tests) | rms 0.35 %, worst 1.55 % (0.30 mm) |
+| One with a lens of 15 %, tilt taken out but not the lens | -5 % (-1.0 mm) |
+
+The stated doubt covered the error in 56 of the 60, twice the doubt in all.
+
+**The same real washer**, now uncropped and without a scale typed in. The three glints were relabelled as `face` and both
+edges called `round`, as before:
+
+| | Calipers | Scale by hand | Square, tilt only | Square, tilt and lens |
+|---|---|---|---|---|
+| Outer diameter | 19.12 mm | 18.72 | 17.58 | 18.73 (-0.39) |
+| Bore | 8.71 mm | 8.42 | 8.19 | 8.66 (-0.05) |
+
+Tilt alone made it worse, as PlatypusOne saw with the same photo. The lens (11 % at the corner) was found from the four
+sides of the square, which are then straight to 0.2 px instead of 0.5; the washer had no part in it. What is left of the
+outer error is more than the lens doubt (0.7 %): the glint on the upper right rim is still cut off. It is one
+photo. It is what led to the lens correction, so it is no independent proof; no constant was fitted to it.
+
+**Not corrected:** the seen face lies above the paper and so looks larger by thickness / camera distance, 1 % for 2 mm at
+200 mm; a print that is not square or not flat; a lens that needs more than one number or is not centred.
+A lone rectangle less than 10 % off square would be taken for the square, so look at the picture.
+
+**Open:** more real photos; the height of the seen face; glints on a rim; ellipses and
 free curves (they become polygons); a photographed rounded plate or slot; correcting by touch instead of by command.
 The decision gate of issue #1, faster than sketching by hand, needs a person with a stopwatch and real photos and is **not** answered.
 

@@ -6,7 +6,9 @@ what it could be, why, and how sure that is. It proposes; only a person
 confirms (:meth:`EvidenceMap.confirm`, :meth:`EvidenceMap.relabel`).
 
 Coordinates are source-image pixels: x to the right, y down, and the centre
-of the top-left pixel is (0.5, 0.5).
+of the top-left pixel is (0.5, 0.5). With a printed square in the photo
+(:mod:`mra.photo.square`) they are pixels of the straightened picture instead,
+and :meth:`EvidenceMap.to_photo` leads back to the photo.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from scipy import ndimage
 
 from mra.photo.arcs import circle_path, flatten, round_fit, trace, walk
 from mra.photo.contours import circle_fit, crossings, outline
+from mra.photo.square import flatten_photo, to_photo
 
 SCHEMA_VERSION = 1
 
@@ -130,7 +133,12 @@ class Region:
 
 @dataclass
 class EvidenceMap:
-    """All regions of one photo, plus what ties them to that photo."""
+    """All regions of one photo, plus what ties them to that photo.
+
+    ``square`` is set when the photo was straightened with a printed square:
+    then ``width``, ``height`` and all coordinates are those of the
+    straightened picture, while ``image_sha256`` stays that of the photo.
+    """
 
     width: int
     height: int
@@ -139,6 +147,7 @@ class EvidenceMap:
     regions: list[Region]
     mm_per_px: float | None = None
     schema_version: int = SCHEMA_VERSION
+    square: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -149,6 +158,12 @@ class EvidenceMap:
         if self.mm_per_px is not None and not (
                 np.isfinite(self.mm_per_px) and self.mm_per_px > 0):
             raise ValueError("mm_per_px must be positive")
+        if self.square is not None:
+            matrix = np.asarray(self.square["matrix"], dtype=float)
+            if (matrix.shape != (3, 3) or not np.isfinite(matrix).all()
+                    or list(self.square["size"]) != [self.width, self.height]
+                    or self.mm_per_px is None):
+                raise ValueError("the printed square of this map is damaged")
         ids = [r.region_id for r in self.regions]
         if len(ids) != len(set(ids)):
             raise ValueError("region ids must be unique")
@@ -158,6 +173,13 @@ class EvidenceMap:
                         and 0 <= start < end <= self.width):
                     raise ValueError(
                         f"region {r.region_id} lies outside the photo")
+
+    def to_photo(self, points: Any) -> np.ndarray:
+        """Coordinates of this map as coordinates of the photo itself."""
+        points = np.atleast_2d(np.asarray(points, dtype=float))
+        if self.square is None:
+            return points
+        return to_photo(self.square, points)
 
     # --------------------------------------------------------- corrections
 
@@ -226,6 +248,7 @@ class EvidenceMap:
             "image": {"name": self.image_name, "sha256": self.image_sha256,
                       "width": self.width, "height": self.height},
             "mm_per_px": self.mm_per_px,
+            "square": self.square,
             "regions": [
                 {**asdict(r), "primitive": r.primitive} for r in self.regions
             ],
@@ -245,6 +268,7 @@ class EvidenceMap:
                    image_name=str(image["name"]),
                    image_sha256=str(image["sha256"]), regions=regions,
                    mm_per_px=data.get("mm_per_px"),
+                   square=data.get("square"),
                    schema_version=int(data["schema_version"]))
 
     def save(self, path: str | Path) -> None:
@@ -269,6 +293,8 @@ def build_map(
     *,
     name: str = "photo",
     mm_per_px: float | None = None,
+    square_mm: float | None = None,
+    square_at: tuple[float, float] | None = None,
 ) -> EvidenceMap:
     """Propose a meaning for every region of a greyscale photo.
 
@@ -276,13 +302,33 @@ def build_map(
         grey: (h, w) uint8 image.
         name: Shown to the user; not a path.
         mm_per_px: Scale in the plane of the part, when it is known.
+        square_mm: Side of a printed square beside the part, which gives the
+            scale and takes out the tilt (:mod:`mra.photo.square`).
+        square_at: A point in that square, when it is not the only one.
 
     Raises:
-        ValueError: No part can be told from the background.
+        ValueError: No part can be told from the background, or the square is
+            not found.
     """
     grey = np.asarray(grey)
     if grey.ndim != 2 or grey.dtype != np.uint8 or min(grey.shape) < 16:
         raise ValueError("expected a greyscale uint8 photo of at least 16 px")
+    digest = image_digest(grey)
+    square, unseen = None, None
+    if square_mm is not None:
+        if mm_per_px is not None:
+            raise ValueError("give the scale or the printed square, not both")
+        flat = flatten_photo(grey, square_mm, square_at)
+        grey, mm_per_px, square = flat.grey, flat.mm_per_px, flat.square
+        # Beyond the photo the part may go on, as it may beyond the frame.
+        unseen = ndimage.binary_dilation(~flat.seen, iterations=2)
+    elif square_at is not None:
+        raise ValueError("the size of the printed square is missing")
+
+    def cut_off(mask: np.ndarray) -> bool:
+        return _touches_frame(mask) or (
+            unseen is not None and bool((mask & unseen).any()))
+
     height, width = grey.shape
     level = ndimage.median_filter(grey.astype(np.float32), size=3)
 
@@ -310,7 +356,7 @@ def build_map(
             region_id=len(regions) + 1, meaning=meaning,
             confidence=round(confidence, 3), reason=reason,
             alternatives=alternatives, runs=_runs(mask),
-            touches_frame=_touches_frame(mask), **extra))
+            touches_frame=cut_off(mask), **extra))
 
     # The part: everything part-like that hangs together, largest first.
     labels, count = ndimage.label(kind == 1, structure=np.ones((3, 3)))
@@ -321,7 +367,7 @@ def build_map(
         raise ValueError("no part found: nothing has an even brightness")
     for rank, index in enumerate(order):
         mask = labels == index
-        cut = _touches_frame(mask)
+        cut = cut_off(mask)
         body = ndimage.binary_fill_holes(mask)
         shape, bulges = trace(body, _within(t, body))
         if rank == 0:
@@ -375,8 +421,8 @@ def build_map(
             outline=outline(mask), circle=circle_fit(points))
 
     return EvidenceMap(width=width, height=height, image_name=name,
-                       image_sha256=image_digest(grey), regions=regions,
-                       mm_per_px=mm_per_px)
+                       image_sha256=digest, regions=regions,
+                       mm_per_px=mm_per_px, square=square)
 
 
 def _components(where: np.ndarray, structure: np.ndarray):

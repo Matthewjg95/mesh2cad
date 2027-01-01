@@ -1,6 +1,8 @@
 """Command line: ``python -m mra.photo``.
 
     map PHOTO -o MAP.json [--mm-per-px S]   propose, writes MAP.png too
+        or --square-mm SIDE [--square-at X Y]   scale and tilt from a printed
+                                            square beside the part
     show MAP.json                           list the regions
     confirm MAP.json ID [ID ...]            agree with a proposal
     set MAP.json ID MEANING                 correct one, 'unknown' included
@@ -23,6 +25,7 @@ from mra.photo.arcs import arc_circle, path_circle
 from mra.photo.evidence import MEANINGS, EvidenceMap, build_map, image_digest
 from mra.photo.hypotheses import map_to_intent
 from mra.photo.overlay import draw_overlay
+from mra.photo.square import length_doubt, redraw
 
 
 def read_grey(path: Path) -> np.ndarray:
@@ -38,6 +41,11 @@ def _picture(map_path: Path, photo: Path) -> Path:
         raise ValueError(f"the picture of this map would replace the photo "
                          f"{photo.name}; give the map another name")
     return picture
+
+
+def _as_mapped(grey: np.ndarray, evidence: EvidenceMap) -> np.ndarray:
+    """The picture that the coordinates of the map belong to."""
+    return redraw(grey, evidence.square)[0] if evidence.square else grey
 
 
 def _show(evidence: EvidenceMap) -> None:
@@ -126,6 +134,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("photo", type=Path)
     p.add_argument("-o", "--out", type=Path, required=True)
     p.add_argument("--mm-per-px", type=float)
+    p.add_argument("--square-mm", type=float, metavar="SIDE",
+                   help="side of a printed square beside the part, measured "
+                        "on the print")
+    p.add_argument("--square-at", type=float, nargs=2, metavar=("X", "Y"),
+                   help="a point of the photo inside that square, when "
+                        "something else could be it")
     for name in ("show", "confirm", "round", "set", "intent"):
         p = sub.add_parser(name)
         p.add_argument("map", type=Path)
@@ -156,9 +170,24 @@ def main(argv: list[str] | None = None) -> int:
             picture = _picture(a.out, a.photo)
             grey = read_grey(a.photo)
             evidence = build_map(grey, name=a.photo.name,
-                                 mm_per_px=a.mm_per_px)
+                                 mm_per_px=a.mm_per_px, square_mm=a.square_mm,
+                                 square_at=a.square_at)
             evidence.save(a.out)
-            draw_overlay(grey, evidence).save(picture)
+            draw_overlay(_as_mapped(grey, evidence), evidence).save(picture)
+            if evidence.square:
+                q = evidence.square
+                x, y = np.mean(q["corners"], axis=0)
+                print(f"printed square at {x:.0f} {y:.0f}: one pixel is "
+                      f"{evidence.mm_per_px:.4f} mm; it was seen "
+                      f"{100 * (1 - q['squeeze']):.1f} % narrower one way")
+                face = next(r for r in evidence.regions if r.meaning == "face")
+                doubt = 100 * length_doubt(q, face.polygon())
+                print(f"lens: {100 * q['lens']:.1f} % at the corner of the "
+                      f"photo, taken out; that leaves {doubt:.1f} % of doubt "
+                      "about lengths at the part" if q["lens"] else
+                      "lens: the square is too small to tell its bend; "
+                      "nothing taken out")
+                print(f"its sides are straight to {q['bend_px']:.1f} px")
             _show(evidence)
             return 0
         evidence = EvidenceMap.load(a.map)
@@ -180,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
                 evidence.relabel(a.id, a.meaning)
             evidence.save(a.map)
             if grey is not None:
-                draw_overlay(grey, evidence).save(picture)
+                draw_overlay(_as_mapped(grey, evidence),
+                             evidence).save(picture)
         if a.command == "step":
             return _step(evidence, a)
         if a.command == "intent":
