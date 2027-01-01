@@ -11,14 +11,21 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_MakeEdge,
+    BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakePolygon,
+    BRepBuilderAPI_MakeWire,
+)
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
-from OCP.TopoDS import TopoDS_Shape
+from OCP.GC import GC_MakeArcOfCircle
+from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Vec
+from OCP.TopoDS import TopoDS_Shape, TopoDS_Wire
 from shapely.geometry import Point, Polygon
 
 from mra.core import Feature, FeatureType
 from mra.intent import IntentResult
+from mra.photo.arcs import arc_middle, flatten, path_circle
 from mra.photo.evidence import EvidenceMap
 from mra.photo.hypotheses import _face_outline, map_to_intent
 from mra.reconstruction.builder import _boolean
@@ -107,13 +114,13 @@ def build_photo_solid(
         problems.append("part of the outline runs along an unknown region: "
                         "relabel that region as face or outside, or take the "
                         "photo again")
-    flat = _polygon(base.params["profile"], "the outline of the face")
+    flat = _polygon(base.params["path"], "the outline of the face")
     problems += _misplaced(evidence, flat, face_id, by_region, leave_out)
     if problems:
         raise ValueError("; ".join(problems))
 
     base.params["height"] = thickness
-    shape = _prism(base.params["profile"], 0.0, thickness)
+    shape = _prism(base.params["path"], 0.0, thickness)
     # What must be left, worked out without the kernel: openings may overlap,
     # so material is counted per layer between two depths.
     cuts: list[tuple[float, Polygon]] = []
@@ -155,20 +162,25 @@ def _misplaced(evidence: EvidenceMap, flat: Polygon, face_id: int,
         if i not in leave_out and not reach.covers(_opening_polygon(f, i)):
             found.append(f"the opening in region {i} is not fully on the "
                          "face: relabel it as outside, or leave it out")
-    joined = _face_outline(evidence, evidence.region(face_id))
-    body = Polygon(joined).buffer(2)
+    base = evidence.region(face_id)
+    joined = _face_outline(evidence, base)
+    body = Polygon(flatten(*joined, 0.02)).buffer(2)
+    # A glint on a round rim may lie partly outside the circle. How far the
+    # whole edge may stray was checked when the circle was fitted.
+    belongs = body.intersects if base.round else body.covers
     for r in evidence.regions:
         if (r.meaning == "face" and r.region_id != face_id
                 and r.status == "confirmed" and r.region_id not in leave_out
                 and r.outline
-                and not body.covers(Polygon(r.outline).buffer(0))):
+                and not belongs(Polygon(r.polygon()).buffer(0))):
             found.append(f"region {r.region_id} is a face that does not touch "
                          "the part: only one part per photo")
     return found
 
 
-def _polygon(points: np.ndarray, what: str) -> Polygon:
-    polygon = Polygon(np.asarray(points)[:, :2])
+def _polygon(path: Mapping[str, np.ndarray], what: str) -> Polygon:
+    size = float(np.ptp(path["corners"], axis=0).max())
+    polygon = Polygon(flatten(path["corners"], path["bulges"], 1e-5 * size))
     if not polygon.is_valid or polygon.area <= 0:
         raise ValueError(f"{what} crosses itself; take the photo again")
     return polygon
@@ -178,7 +190,7 @@ def _opening_polygon(f: Feature, region_id: int) -> Polygon:
     if f.feature_type == FeatureType.HOLE:
         return Point(f.params["center"][:2]).buffer(
             f.params["diameter"] / 2, quad_segs=_CIRCLE_SEGMENTS)
-    return _polygon(f.params["outline"], f"the outline of region {region_id}")
+    return _polygon(f.params["path"], f"the outline of region {region_id}")
 
 
 def _expected_volume(flat: Polygon, cuts: list[tuple[float, Polygon]],
@@ -207,17 +219,43 @@ def _cutter(f: Feature, low: float, high: float) -> TopoDS_Shape:
         return BRepPrimAPI_MakeCylinder(
             gp_Ax2(gp_Pnt(x, y, low), gp_Dir(0, 0, 1)),
             f.params["diameter"] / 2, high - low).Shape()
-    return _prism(f.params["outline"], low, high)
+    return _prism(f.params["path"], low, high)
 
 
-def _prism(points: np.ndarray, low: float, high: float) -> TopoDS_Shape:
+def _wire(path: Mapping[str, np.ndarray], z: float) -> TopoDS_Wire:
     # Straight sides stay straight: the mesh route's wire builder may turn a
     # regular polygon into a circle, which nobody confirmed here.
-    wire = BRepBuilderAPI_MakePolygon()
-    for p in np.asarray(points, dtype=float):
-        wire.Add(gp_Pnt(float(p[0]), float(p[1]), low))
-    wire.Close()
-    face = BRepBuilderAPI_MakeFace(wire.Wire(), True)
+    corners, bulges = path["corners"], path["bulges"]
+
+    def at(p: np.ndarray) -> gp_Pnt:
+        return gp_Pnt(float(p[0]), float(p[1]), z)
+
+    if not np.any(bulges):
+        polygon = BRepBuilderAPI_MakePolygon()
+        for p in corners:
+            polygon.Add(at(p))
+        polygon.Close()
+        return polygon.Wire()
+    wire = BRepBuilderAPI_MakeWire()
+    circle = path_circle(corners, bulges)
+    if circle is not None:
+        axis = gp_Ax2(at(circle[0]), gp_Dir(0, 0, 1))
+        wire.Add(BRepBuilderAPI_MakeEdge(gp_Circ(axis, circle[1])).Edge())
+        return wire.Wire()
+    for a, b, bulge in zip(corners, np.roll(corners, -1, axis=0), bulges):
+        if bulge:
+            arc = GC_MakeArcOfCircle(at(a), at(arc_middle(a, b, bulge)), at(b))
+            wire.Add(BRepBuilderAPI_MakeEdge(arc.Value()).Edge())
+        else:
+            wire.Add(BRepBuilderAPI_MakeEdge(at(a), at(b)).Edge())
+    if not wire.IsDone():
+        raise RuntimeError("the sides of an outline do not join")
+    return wire.Wire()
+
+
+def _prism(path: Mapping[str, np.ndarray], low: float,
+           high: float) -> TopoDS_Shape:
+    face = BRepBuilderAPI_MakeFace(_wire(path, low), True)
     if not face.IsDone():
         raise RuntimeError("an outline gives no flat face")
     return BRepPrimAPI_MakePrism(face.Face(), gp_Vec(0, 0, high - low)).Shape()

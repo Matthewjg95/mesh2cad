@@ -20,7 +20,8 @@ from typing import Any, Mapping
 import numpy as np
 from scipy import ndimage
 
-from mra.photo.contours import circle_fit, crossings, outline, refine_outline
+from mra.photo.arcs import circle_path, flatten, round_fit, trace, walk
+from mra.photo.contours import circle_fit, crossings, outline
 
 SCHEMA_VERSION = 1
 
@@ -62,8 +63,12 @@ class Region:
         source: Who set the meaning: ``auto`` or ``user``.
         alternatives: Other meanings the evidence allows.
         runs: The pixels, as rows of ``[y, x_start, x_end)``.
-        outline: Closed boundary polygon in pixels, first point not repeated.
+        outline: Corners of the closed boundary in pixels, first one not
+            repeated.
+        bulges: One per corner, for the side that starts there: 0 is straight,
+            otherwise an arc (see :mod:`mra.photo.arcs`). Empty: all straight.
         circle: ``{"x", "y", "radius", "rms"}`` in pixels when one fits.
+        round: A person said that the boundary is a circle.
         touches_frame: The region is cut off by the edge of the photo.
         proposed: The program's own meaning, kept after a correction.
     """
@@ -77,7 +82,9 @@ class Region:
     source: str = "auto"
     alternatives: list[str] = field(default_factory=list)
     outline: list[list[float]] = field(default_factory=list)
+    bulges: list[float] = field(default_factory=list)
     circle: dict[str, float] | None = None
+    round: bool = False
     touches_frame: bool = False
     proposed: str = ""
 
@@ -96,6 +103,11 @@ class Region:
             raise ValueError(f"unknown source {self.source!r}")
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence must be in [0, 1]")
+        self.bulges = self.bulges or [0.0] * len(self.outline)
+        if len(self.bulges) != len(self.outline):
+            raise ValueError("an outline needs one bulge per corner")
+        if not all(np.isfinite(b) for b in self.bulges):
+            raise ValueError("a bulge must be a number")
 
     @property
     def primitive(self) -> str | None:
@@ -104,6 +116,10 @@ class Region:
     @property
     def area_px(self) -> int:
         return sum(end - start for _, start, end in self.runs)
+
+    def polygon(self) -> np.ndarray:
+        """The boundary with its arcs as short chords, in pixels."""
+        return flatten(self.outline, self.bulges, 0.02)
 
     def mask(self, height: int, width: int) -> np.ndarray:
         out = np.zeros((height, width), dtype=bool)
@@ -173,6 +189,32 @@ class EvidenceMap:
         r.meaning = meaning
         r.status = "confirmed"
         r.source = "user"
+        return r
+
+    def make_round(self, region_id: int) -> Region:
+        """A person says that the face or opening is round.
+
+        The program sees only how far the edge strays from a circle, which a
+        glint or a slight tilt does as well as a flat or a notch.
+        """
+        r = self.region(region_id)
+        if r.meaning not in ("face", "hole", "window"):
+            raise ValueError(f"region {region_id} is {r.meaning}: only a face "
+                             "or an opening can be round")
+        if r.touches_frame:
+            raise ValueError(f"region {region_id} is cut off by the edge of "
+                             "the photo")
+        sides = walk(r.outline, r.bulges) if r.outline else []
+        circle = round_fit(np.vstack(sides)) if sides else None
+        if circle is None:
+            raise ValueError(f"region {region_id} is too far from a circle")
+        r.reason = (f"called round by the user; the edge is up to "
+                    f"{circle.pop('worst'):.1f} px off the circle")
+        r.circle = circle
+        r.outline, r.bulges = circle_path(circle)
+        r.round = True
+        r.meaning = "face" if r.meaning == "face" else "hole"
+        r.status, r.source = "confirmed", "user"
         return r
 
     # -------------------------------------------------------- interchange
@@ -281,16 +323,16 @@ def build_map(
         mask = labels == index
         cut = _touches_frame(mask)
         body = ndimage.binary_fill_holes(mask)
-        shape = refine_outline(outline(body), _within(t, body))
+        shape, bulges = trace(body, _within(t, body))
         if rank == 0:
             add(mask, "face", 0.4 if cut else 0.9,
                 "largest evenly lit region"
                 + ("; cut off by the edge of the photo" if cut else ""),
-                ["unknown"], outline=shape)
+                ["unknown"], outline=shape, bulges=bulges)
         else:
             add(mask, "unknown", 0.0,
                 "lit like the part but not connected to it", ["face"],
-                outline=shape)
+                outline=shape, bulges=bulges)
     face = ndimage.binary_fill_holes(labels == order[0])
 
     # Background-like: outside, or enclosed by the part.
@@ -304,19 +346,24 @@ def build_map(
             continue
         points = crossings(t, mask)
         circle = circle_fit(points)
-        shape = refine_outline(outline(mask), points)
         if circle is not None:
+            shape, bulges = circle_path(circle)
             fit = 1.0 - min(1.0, circle["rms"] / 1.0)
             add(mask, "hole", _OPENING_CONFIDENCE_CAP * fit,
                 f"round, {circle['rms']:.2f} px off a circle, as dark as the "
                 "background; a dark mark would look the same",
                 ["countersink", "face", "unknown"], outline=shape,
-                circle=circle)
+                bulges=bulges, circle=circle)
         else:
+            shape, bulges = trace(mask, points)
+            near = round_fit(points)
             add(mask, "window", 0.6,
                 "not round, as dark as the background; a dark mark or a "
-                "shadow would look the same", ["face", "unknown"],
-                outline=shape)
+                "shadow would look the same"
+                + (f". Up to {near['worst']:.1f} px off a circle: if it is "
+                   "round in reality, use 'round'" if near else ""),
+                ["face", "unknown"] + (["hole"] if near else []),
+                outline=shape, bulges=bulges)
 
     # Neither: shadow, glare, a slope, or something in front.
     for mask in _components(kind == 2, np.ones((3, 3))):

@@ -10,13 +10,14 @@ python -m mra.photo map part.jpg -o part.json --mm-per-px 0.08   # proposes; als
 python -m mra.photo confirm part.json 1 4 5                      # these are right
 python -m mra.photo set part.json 3 face --photo part.jpg        # 3 is a black dot, not a hole
 python -m mra.photo set part.json 7 unknown                      # cannot be told from this photo
+python -m mra.photo round part.json 1 4                          # these are circles, in spite of a glint
 python -m mra.photo intent part.json                             # features, and what is still open
 python -m mra.photo step part.json -o part.step --thickness 4 --through 4 --depth 5=1.5   # the editable solid
 ```
 
 `step` needs the thickness and, for every opening, either `--through ID` or `--depth ID=MM`, all measured on the part.
 It writes nothing while a region is undecided; `--leave-out ID` drops one on purpose. The seen face is at Z = thickness.
-Holes are real cylinders and walls are flat faces. Before the file gets its name it is read back and its volume is
+Holes, round parts, slot ends and rounded corners are real cylinders, all other walls flat faces. Before the file gets its name it is read back and its volume is
 compared with the same shape worked out in the plane.
 
 With `--photo` the picture is drawn again; a different photo is refused.
@@ -35,6 +36,9 @@ darker. The scale is given by hand for now.
 | `unknown` | none | shadow, glare, a slope, something in front |
 | `outside` | none | background up to the frame |
 
+`outline` holds the corners and `bulges` one number for the side that starts at each: 0 is straight, otherwise an arc
+with `tan(sweep / 4)`, as in DXF. Two corners with two bulges of 1 are a full circle.
+
 The JSON holds for each region the pixels, outline and circle in source-image coordinates, the confidence and its
 reason, other possible meanings, who set the label, and what was first proposed. The outlines are the silhouette edge
 (`face`) and the feature edges (openings).
@@ -47,6 +51,10 @@ reason, other possible meanings, who set the label, and what was first proposed.
 - Outline sides beside an unknown region are listed in `uncertain_sides`. Relabel the region as `face` or `outside`,
   or take the photo again.
 - A part cut off by the frame gives no intent.
+- Arcs are only claimed between straight sides, or as a full circle. An ellipse, a free curve or arcs side by side stay a
+  polygon, and so does a side that bends by less than 10 degrees: a lens does that too.
+- An edge with glints is not called round by the program. It says how far the edge strays, and a person decides with
+  `round`. More than 15 % of the radius off is refused. A flat or a notch looks the same as a glint here, so look first.
 - `step` refuses an outline beside an unknown region, an opening that is not fully on the face, and a second part.
 
 ## State on 2026-12-31
@@ -67,23 +75,35 @@ written file, is at most 0.042 mm off at 0.2 mm per pixel. A plate turned by 0 t
 degrees (180 photos, one run; seven angles stay in the tests) always came back with four sides, at most 0.16 px off.
 Before pieces of one side were joined, the plate turned by 30 degrees had 38 faces instead of 7.
 
+**Arcs** (`tests/test_photo_arcs.py`, synthetic, 0.2 mm per px, sizes from the written file or the solid):
+
+| Random drawn parts, any angle | Recognised | Radius off by at most |
+|---|---|---|
+| 30 slots, 14 to 90 px wide | 30 | 0.09 px (0.02 mm) |
+| 96 plates with four rounded corners, radius 6 to 65 px | 95; one radius of 6.5 px came back sharp | 0.48 px (0.10 mm) |
+| 30 plates with sharp corners | 30, no arc made up | |
+
+A washer comes back with 4 faces. Ellipses, an egg, 12 and 20 sided plates, bevels of 8 px and bowed sides get no arc.
+
 **One real photo**, tried by hand on 2026-12-31: the washer `scan-0053` in PlatypusOne, 640 x 480 px, camera 8.8 degrees
 off square, cropped to the washer, scale from the printed 20 mm square beside it.
 
 | | Calipers | From the photo | Off |
 |---|---|---|---|
-| Outer diameter (from the area) | 19.12 mm | 18.67 mm | -0.45 mm |
-| Bore (from the area) | 8.71 mm | 8.44 mm | -0.27 mm |
+| Outer diameter | 19.12 mm | 18.72 mm | -0.40 mm |
+| Bore | 8.71 mm | 8.42 mm | -0.29 mm |
 
-Three thin glints on its edge had to be relabelled first. The bore was proposed as `window`, not `hole`, and both circles
-became polygons: 50 faces instead of 4. Uncropped, the larger printed square is taken for the part. The square itself
+Four thin glints had to be relabelled as `face`, and both edges called `round`: they stray up to 6 px from a circle,
+because of the glints and the tilt. The STEP file then has 4 faces; as polygons it had 50. The sizes did not get better by
+that. Uncropped, the larger printed square is taken for the part. The square itself
 came back with five sides, because one of its edges bends by 1.5 px in the photo. The thickness was not measured. This says that the chain runs on a real
 photo, not that it is accurate.
 
-**Open:** more real photos; lens distortion and tilt (not corrected); finding the scale in the photo; curved outlines
-(they become polygons, and corner radii below about 6 px become sharp); correcting by touch instead of by command.
+**Open:** more real photos; lens distortion and tilt (not corrected); finding the scale in the photo; ellipses and
+free curves (they become polygons); a photographed rounded plate or slot; correcting by touch instead of by command.
 The decision gate of issue #1, faster than sketching by hand, needs a person with a stopwatch and real photos and is **not** answered.
 
 **Assumed limits** (constants in `mra/photo/`): 40 grey levels of contrast; edge points within 0.6 px of one line are one
-straight side, so a gentler bend is lost; the walls are square to the face, and the scale holds at the seen face;
+straight side, so a gentler bend is lost; corner radii below 5 px become sharp or a bevel, and up to 7 px they may; a bevel with legs of about 5 px can
+come back as a radius of 8; the walls are square to the face, and the scale holds at the seen face;
 bevels with legs under about 4 px read as sharp corners; edges blurred over more than about 5 px show up as `unknown`, so scale a soft, very large photo down.

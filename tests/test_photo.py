@@ -27,7 +27,7 @@ WINDOW = (90.4, 170.3, 170.6, 215.7)
 
 def photo(*, plate=PLATE, holes=HOLES, window=WINDOW, marks=(),
           part=PART, background=BACKGROUND, seed=1) -> np.ndarray:
-    """``marks``: (kind, box, grey) painted last, kind ellipse/rectangle."""
+    """``marks``: (kind, box or points, grey), painted last with ImageDraw."""
     k = 8
     image = Image.new("L", (W * k, H * k), background)
     d = ImageDraw.Draw(image)
@@ -38,7 +38,7 @@ def photo(*, plate=PLATE, holes=HOLES, window=WINDOW, marks=(),
     if window:
         d.rectangle([v * k for v in window], fill=background)
     for kind, box, grey in marks:
-        getattr(d, kind)([v * k for v in box], fill=grey)
+        getattr(d, kind)((np.asarray(box) * k).ravel().tolist(), fill=grey)
     a = np.asarray(image, dtype=float).reshape(H, k, W, k).mean(axis=(1, 3))
     a = ndimage.gaussian_filter(a, 0.8)
     a += np.random.default_rng(seed).normal(0, 3, a.shape)

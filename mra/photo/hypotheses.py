@@ -14,13 +14,15 @@ from scipy import ndimage
 
 from mra.core import Confidence, Feature, FeatureType, Question
 from mra.intent import IntentResult
-from mra.photo.contours import crossings, outline, refine_outline
+from mra.photo.arcs import Path, circle_path, flatten, round_fit, trace, walk
+from mra.photo.contours import crossings
 from mra.photo.evidence import EvidenceMap, Region
 
 # Meanings that one square-on photo can turn into a feature. A countersink,
 # boss, dome or blend needs a depth that such a photo does not show.
 _OPENINGS = {"hole": FeatureType.HOLE,
              "window": FeatureType.CONNECTOR_CUTOUT}
+_CHORD_PX = 0.02          # arcs as chords, for users of plain polygons
 
 
 def map_to_intent(evidence: EvidenceMap) -> IntentResult:
@@ -30,8 +32,13 @@ def map_to_intent(evidence: EvidenceMap) -> IntentResult:
     box around the face, X to the right, Y up, Z towards the camera.
     Depths are never invented: ``height`` and ``depth`` are None, and a
     question asks for them. Answer those before the result goes on to
-    reconstruction. ``uncertain_sides`` of the base lists the profile sides
-    that run along an unknown region (side i goes from point i to i + 1).
+    reconstruction.
+
+    ``path`` of the base and of a window holds corners and bulges, the exact
+    shape with its arcs (:mod:`mra.photo.arcs`). ``profile`` and ``outline``
+    are the same with arcs as short chords, for users that know only polygons.
+    ``uncertain_sides`` of the base lists the sides of ``path`` that run along
+    an unknown region (side i goes from corner i to i + 1).
 
     Raises:
         ValueError: The scale is unknown or no face is confirmed.
@@ -50,16 +57,21 @@ def map_to_intent(evidence: EvidenceMap) -> IntentResult:
 
     scale = evidence.mm_per_px
     shape = _face_outline(evidence, base)
-    if len(shape) < 3:
+    edge = flatten(*shape, _CHORD_PX)
+    if len(edge) < 3:
         raise ValueError("the face has no usable outline")
-    corners = np.asarray(shape)
-    unsure = _uncertain_sides(evidence, corners)
-    left, bottom = corners[:, 0].min(), corners[:, 1].max()
+    unsure = _uncertain_sides(evidence, shape)
+    left, bottom = edge[:, 0].min(), edge[:, 1].max()
 
     def to_mm(points: Any) -> np.ndarray:
         p = np.atleast_2d(np.asarray(points, dtype=float))
         return np.column_stack([(p[:, 0] - left) * scale,
                                 (bottom - p[:, 1]) * scale])
+
+    def path(corners: Any, bulges: Any) -> dict[str, np.ndarray]:
+        # Y turns round, and with it the side to which an arc bends.
+        return {"corners": to_mm(corners),
+                "bulges": 0.0 - np.asarray(bulges, dtype=float)}
 
     up = np.array([0.0, 0.0, 1.0])
     result = IntentResult(extrude_direction=up)
@@ -92,8 +104,8 @@ def map_to_intent(evidence: EvidenceMap) -> IntentResult:
             feature_ids=feature_ids or []))
 
     feature(FeatureType.EXTRUSION, base, {
-        "direction": up, "height": None, "profile": to_mm(shape),
-        "uncertain_sides": unsure})
+        "direction": up, "height": None, "profile": to_mm(edge),
+        "path": path(*shape), "uncertain_sides": unsure})
     ask("How thick is the part? A photo from the front does not show it.",
         ["Measure it"], [0])
     if unsure:
@@ -122,10 +134,11 @@ def map_to_intent(evidence: EvidenceMap) -> IntentResult:
                 params |= {"center": np.array([c[0], c[1], 0.0]), "axis": up,
                            "diameter": 2 * r.circle["radius"] * scale}
             else:
-                loop = to_mm(r.outline)
+                loop = to_mm(flatten(r.outline, r.bulges, _CHORD_PX))
                 size = np.ptp(loop, axis=0)
                 params |= {
                     "outline": np.column_stack([loop, np.zeros(len(loop))]),
+                    "path": path(r.outline, r.bulges),
                     "normal": up, "width": float(size[0]),
                     "height": float(size[1])}
             feature(_OPENINGS[r.meaning], r, params)
@@ -138,7 +151,7 @@ def map_to_intent(evidence: EvidenceMap) -> IntentResult:
     return result
 
 
-def _face_outline(evidence: EvidenceMap, base: Region) -> list[list[float]]:
+def _face_outline(evidence: EvidenceMap, base: Region) -> Path:
     """The outline of the face, joined with areas a person added to it."""
     size = (evidence.height, evidence.width)
     body = ndimage.binary_fill_holes(base.mask(*size))
@@ -149,7 +162,7 @@ def _face_outline(evidence: EvidenceMap, base: Region) -> list[list[float]]:
             if (mask & ~body).any():
                 added |= mask
     if not added.any():
-        return base.outline
+        return np.asarray(base.outline), np.asarray(base.bulges)
     joined = ndimage.binary_closing(np.pad(body | added, 4),
                                     structure=np.ones((3, 3)),
                                     iterations=2)[4:-4, 4:-4]
@@ -161,19 +174,18 @@ def _face_outline(evidence: EvidenceMap, base: Region) -> list[list[float]]:
     # which is good to about half a pixel.
     near = ndimage.binary_dilation(added, iterations=4)
     rough = crossings(joined.astype(float), joined)
-    measured = np.vstack(_walk(np.asarray(base.outline)))
+    measured = np.vstack(walk(base.outline, base.bulges))
     points = np.vstack([rough[_at(near, rough)],
                         measured[~_at(near, measured)]])
-    return refine_outline(outline(joined), points)
-
-
-def _walk(corners: np.ndarray) -> list[np.ndarray]:
-    """Points about a pixel apart along every side of a closed polygon."""
-    sides = []
-    for a, b in zip(corners, np.roll(corners, -1, axis=0)):
-        steps = max(2, int(np.hypot(*(b - a))))
-        sides.append(a + (b - a) * np.linspace(0, 1, steps)[:, None])
-    return sides
+    if base.round:
+        circle = round_fit(points)
+        if circle is None:
+            raise ValueError("with the areas added to it the face is not "
+                             "round any more")
+        corners, bulges = circle_path(circle)
+    else:
+        corners, bulges = trace(joined, points)
+    return np.asarray(corners), np.asarray(bulges)
 
 
 def _at(mask: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -182,7 +194,7 @@ def _at(mask: np.ndarray, points: np.ndarray) -> np.ndarray:
     return mask[y, x]
 
 
-def _uncertain_sides(evidence: EvidenceMap, corners: np.ndarray) -> list[int]:
+def _uncertain_sides(evidence: EvidenceMap, path: Path) -> list[int]:
     size = (evidence.height, evidence.width)
     unknown = np.zeros(size, dtype=bool)
     for r in evidence.regions:
@@ -191,5 +203,5 @@ def _uncertain_sides(evidence: EvidenceMap, corners: np.ndarray) -> list[int]:
     if not unknown.any():
         return []
     near = ndimage.binary_dilation(unknown, iterations=3)
-    return [i for i, side in enumerate(_walk(corners))
+    return [i for i, side in enumerate(walk(*path))
             if _at(near, side).any()]

@@ -4,6 +4,7 @@
     show MAP.json                           list the regions
     confirm MAP.json ID [ID ...]            agree with a proposal
     set MAP.json ID MEANING                 correct one, 'unknown' included
+    round MAP.json ID [ID ...]              it is a circle, glints or not
     intent MAP.json                         what the confirmed regions give
     step MAP.json -o PART.step --thickness MM [--through ID ...]
          [--depth ID=MM ...] [--leave-out ID ...]   the editable solid
@@ -18,6 +19,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
+from mra.photo.arcs import arc_circle, path_circle
 from mra.photo.evidence import MEANINGS, EvidenceMap, build_map, image_digest
 from mra.photo.hypotheses import map_to_intent
 from mra.photo.overlay import draw_overlay
@@ -47,6 +49,20 @@ def _show(evidence: EvidenceMap) -> None:
                 size += f" = {2 * r.circle['radius'] * evidence.mm_per_px:.2f} mm"
         print(f"{r.region_id:3}  {r.meaning:12} {r.status:10} "
               f"{r.confidence:.2f}  {size}  ({r.reason})")
+
+
+def _sides(path: dict[str, np.ndarray]) -> str:
+    """What an outline is made of, with the radii a person can check."""
+    corners, bulges = path["corners"], path["bulges"]
+    circle = path_circle(corners, bulges)
+    if circle is not None:
+        return f"round, diameter {2 * circle[1]:.2f} mm"
+    text = f"{len(corners)} sides"
+    radii = [f"{arc_circle(a, b, h)[1]:.2f}" for a, b, h in zip(
+        corners, np.roll(corners, -1, axis=0), bulges) if h]
+    if radii:
+        text += f", {len(radii)} of them arcs of radius {', '.join(radii)} mm"
+    return text
 
 
 def _depth(text: str) -> tuple[int, float]:
@@ -85,13 +101,15 @@ def _step(evidence: EvidenceMap, a: argparse.Namespace) -> int:
         draft.unlink(missing_ok=True)
     base, *openings = solid.intent.features
     w, h = np.ptp(base.params["profile"], axis=0)
-    print(f"plate {w:.2f} x {h:.2f} x {a.thickness:.2f} mm")
+    print(f"plate {w:.2f} x {h:.2f} x {a.thickness:.2f} mm, "
+          f"{_sides(base.params['path'])}")
     for f in openings:
         p = f.params
-        size = (f"hole diameter {p['diameter']:.2f}" if "diameter" in p
-                else f"window {p['width']:.2f} x {p['height']:.2f}")
+        size = (f"hole diameter {p['diameter']:.2f} mm" if "diameter" in p
+                else f"window {p['width']:.2f} x {p['height']:.2f} mm, "
+                     f"{_sides(p['path'])}")
         depth = "through" if p["through"] else f"{p['depth']:.2f} mm deep"
-        print(f"{size} mm, {depth} (region {f.provenance[0]['region_id']})")
+        print(f"{size}, {depth} (region {f.provenance[0]['region_id']})")
     for i in sorted(set(a.leave_out)):
         print(f"left out: region {i} ({evidence.region(i).meaning})")
     print(f"one pixel is {evidence.mm_per_px:.3f} mm; {a.out} holds "
@@ -108,15 +126,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("photo", type=Path)
     p.add_argument("-o", "--out", type=Path, required=True)
     p.add_argument("--mm-per-px", type=float)
-    for name in ("show", "confirm", "set", "intent"):
+    for name in ("show", "confirm", "round", "set", "intent"):
         p = sub.add_parser(name)
         p.add_argument("map", type=Path)
-        if name == "confirm":
+        if name in ("confirm", "round"):
             p.add_argument("id", type=int, nargs="+")
         if name == "set":
             p.add_argument("id", type=int)
             p.add_argument("meaning", choices=list(MEANINGS))
-        if name in ("confirm", "set"):
+        if name in ("confirm", "round", "set"):
             p.add_argument("--photo", type=Path,
                            help="the photo, to draw the picture again")
     p = sub.add_parser("step")
@@ -144,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             _show(evidence)
             return 0
         evidence = EvidenceMap.load(a.map)
-        if a.command in ("confirm", "set"):
+        if a.command in ("confirm", "round", "set"):
             grey = None
             if a.photo:
                 picture = _picture(a.map, a.photo)
@@ -154,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
             if a.command == "confirm":
                 for i in a.id:
                     evidence.confirm(i)
+            elif a.command == "round":
+                for i in a.id:
+                    r = evidence.make_round(i)
+                    print(f"region {i}: {r.reason}")
             else:
                 evidence.relabel(a.id, a.meaning)
             evidence.save(a.map)
@@ -169,9 +191,9 @@ def main(argv: list[str] | None = None) -> int:
                     text = (f"diameter {p['diameter']:.2f} mm at "
                             f"{p['center'][0]:.2f}, {p['center'][1]:.2f}")
                 else:
-                    shape = p.get("profile", p.get("outline"))
-                    w, h = np.ptp(shape, axis=0)[:2]
-                    text = f"{w:.2f} x {h:.2f} mm, {len(shape)} corners"
+                    w, h = np.ptp(p.get("profile", p.get("outline")),
+                                  axis=0)[:2]
+                    text = f"{w:.2f} x {h:.2f} mm, {_sides(p['path'])}"
                 print(f"{f.feature_type.value}: {text} "
                       f"(region {f.provenance[0]['region_id']})")
             for q in result.questions:

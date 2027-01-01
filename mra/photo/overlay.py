@@ -51,8 +51,8 @@ def draw_overlay(grey: np.ndarray, evidence: EvidenceMap) -> Image.Image:
     draw = ImageDraw.Draw(out)
     for r in shown:
         colour = COLOURS[r.meaning]
-        if len(r.outline) >= 3:
-            loop = [tuple(p) for p in r.outline]
+        if len(r.outline) >= 2:
+            loop = [tuple(p) for p in r.polygon()]
             draw.line(loop + loop[:1], fill=colour, width=2)
     for r in shown:
         x, y = _label_place(r.mask(evidence.height, evidence.width))
