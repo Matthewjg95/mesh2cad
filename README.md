@@ -75,13 +75,23 @@ Workflow: **Import STL → (Isolate Body) → Repair Mesh → Recognize Features
 Reconstruct CAD** (wizards ask about holes and cost tradeoffs) **→ Validate →
 Export STEP** — or **Sheet Version** for the flat-cut variant.
 
+## Can it be milled?
+
+```bash
+python -m mra.machining PART.step --out report
+```
+
+Says whether 3-axis milling and drilling can make the part, where it fails
+and what would help, with a picture. Works on any STEP solid, not only on
+ones from this tool. See [docs/MACHINING_CHECK.md](docs/MACHINING_CHECK.md).
+
 ## Tests
 
 ```bash
 .venv/Scripts/python -m pytest tests -q
 ```
 
-85 tests cover every stage on synthetic parts built with boolean CSG, plus
+The tests cover every stage on synthetic parts built with boolean CSG, plus
 STEP round-trips verifying the output is analytic (real `CIRCLE` entities,
 never point soup).
 
@@ -93,8 +103,10 @@ mra/
   meshproc/        Stage 1 — import, repair, stats, body splitting
   recognition/     Stage 2 — segmentation + surface fitting
   intent/          Stage 3 — feature/intent recovery
+  photo/           Experiment: labelled photo regions -> intent (docs/PHOTO_MAP.md)
   reconstruction/  Stage 5 — B-Rep building, bridges, fillets, sheet
   validation/      Stage 6 — solid health checks
+  machining/       Can a STEP part be milled? (docs/MACHINING_CHECK.md)
   export/          Stage 7 — STEP writer + hole schedules
   dfm.py           Machining cost model & simplification transforms
   gui/             PySide6 workbench (viewport, wizards, dialogs)
